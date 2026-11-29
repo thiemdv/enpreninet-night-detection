@@ -353,6 +353,7 @@ def train_and_infer_frcnn(
     amp: bool | None = None,
     resume: bool = False,
     num_workers: int | None = None,
+    lr_scheduler: str | None = None,
 ) -> tuple[Path, Path, float, float | None]:
     """Train Faster R-CNN ResNet-152 with CUDA AMP fp16, resumable checkpoints, and immediate best saving."""
     seed = int(cfg["project"]["seed"])
@@ -431,12 +432,22 @@ def train_and_infer_frcnn(
         trainable_backbone_layers=trainable_layers,
     ).to(device)
 
+    total_epochs = max(1, epochs)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.SGD(
         params,
         lr=float(frcnn_cfg["learning_rate"]),
         momentum=float(frcnn_cfg["momentum"]),
         weight_decay=float(frcnn_cfg["weight_decay"]),
+    )
+    sched_name = (lr_scheduler or str(frcnn_cfg.get("lr_scheduler", "cosine"))).lower()
+    if sched_name not in {"cosine", "none"}:
+        raise ValueError(f"Unsupported lr_scheduler: {sched_name!r}; expected 'cosine' or 'none'")
+    lr_min = float(frcnn_cfg.get("lr_min", 1e-4))
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_epochs, eta_min=lr_min)
+        if sched_name == "cosine"
+        else None
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -463,6 +474,7 @@ def train_and_infer_frcnn(
             "image_variant": image_variant,
             "trainable_backbone_layers": trainable_layers,
             "amp": use_amp,
+            "lr_scheduler": sched_name,
             "epoch": epoch_num,
             "best_val_loss": best_vl,
             "dataset_fingerprint": eval_ds.dataset_fingerprint,
@@ -472,6 +484,8 @@ def train_and_infer_frcnn(
         if include_optimizer:
             payload["optimizer_state_dict"] = optimizer.state_dict()
             payload["scaler_state_dict"] = scaler.state_dict()
+            if scheduler is not None:
+                payload["scheduler_state_dict"] = scheduler.state_dict()
         torch.save(payload, target_path)
 
     start_epoch = 0
@@ -493,17 +507,24 @@ def train_and_infer_frcnn(
         if "scaler_state_dict" in resume_ckpt and use_amp:
             scaler.load_state_dict(resume_ckpt["scaler_state_dict"])
         start_epoch = int(resume_ckpt.get("epoch", 0))
+        if scheduler is not None:
+            if "scheduler_state_dict" in resume_ckpt:
+                scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+            else:
+                for _ in range(start_epoch):
+                    scheduler.step()
         best_val_loss = resume_ckpt.get("best_val_loss")
         if ckpt_path.is_file():
             best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             best_state_dict_cpu = best_ckpt["model_state_dict"]
         print(
             f"[train_infer_frcnn] Resumed from {last_ckpt_path} "
-            f"(completed_epochs={start_epoch}/{epochs}, best_val_loss={best_val_loss})"
+            f"(completed_epochs={start_epoch}/{total_epochs}, lr={optimizer.param_groups[0]['lr']:.6f}, "
+            f"best_val_loss={best_val_loss})"
         )
 
-    total_epochs = max(1, epochs)
     for epoch_idx in range(start_epoch, total_epochs):
+        current_lr = float(optimizer.param_groups[0]["lr"])
         model.train()
         epoch_losses: list[float] = []
         for step_idx, (images, targets) in enumerate(train_loader):
@@ -532,11 +553,15 @@ def train_and_infer_frcnn(
             if dummy and step_idx >= 0:
                 break  # 1 batch/step offline smoke test
 
+        if scheduler is not None:
+            scheduler.step()
+
         current_state_cpu = _cpu_state_dict(model)
         if val_loader is not None:
             val_loss = _compute_validation_loss(model, val_loader, device, use_amp=use_amp)
             print(
-                f"[train_infer_frcnn] Epoch {epoch_idx + 1}/{total_epochs} (amp={use_amp}) "
+                f"[train_infer_frcnn] Epoch {epoch_idx + 1}/{total_epochs} "
+                f"(amp={use_amp}, lr={current_lr:.6f}) "
                 f"train_loss={float(np.mean(epoch_losses)):.4f} val_loss={val_loss:.4f}"
             )
             if best_val_loss is None or val_loss < best_val_loss:
@@ -579,6 +604,7 @@ def train_and_infer_frcnn(
             "score_floor": score_floor,
             "seed": seed,
             "amp": use_amp,
+            "lr_scheduler": sched_name,
             "pretrained_backbone": use_pretrained,
             "trainable_backbone_layers": trainable_layers,
             "best_val_loss": best_val_loss,
@@ -614,6 +640,13 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(amp=None)
     parser.add_argument("--resume", action="store_true", default=False, help="Resume training from last.pth checkpoint")
     parser.add_argument("--num-workers", type=int, default=None, help="DataLoader worker processes (default 2 on CUDA)")
+    parser.add_argument(
+        "--lr-scheduler",
+        type=str,
+        choices=("cosine", "none"),
+        default=None,
+        help="Override models.faster_rcnn.lr_scheduler (default: cosine)",
+    )
     parser.add_argument("--dummy", action="store_true", help="Run offline CPU smoke test (weights=None, 1 batch/step)")
     return parser.parse_args()
 
@@ -645,6 +678,7 @@ def main() -> None:
         amp=args.amp,
         resume=args.resume,
         num_workers=args.num_workers,
+        lr_scheduler=args.lr_scheduler,
     )
 
     preds = torch.load(preds_path, weights_only=True)

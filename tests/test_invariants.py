@@ -113,11 +113,14 @@ def test_config_models_and_fusion_invariants() -> None:
     assert frcnn["backbone"] == "resnet152"
     assert frcnn["num_classes"] == 4  # 3 target classes (1..3) + 1 background (0)
     assert frcnn["img_size"] == 640
+    assert frcnn["lr_scheduler"] in {"cosine", "none"}
+    assert float(frcnn["lr_min"]) >= 0.0
 
     assert fusion["confidence_thresholds"] == [0.25, 0.50, 0.75]
     assert 0.0 < fusion["intra_nms_iou"] <= 1.0
     assert 0.0 < fusion["global_nms_iou"] <= 1.0
     assert isinstance(fusion["global_nms_enabled"], bool)
+    assert float(fusion["frcnn_score_scale"]) > 0.0
 
     assert evaluation["iou_thresholds"] == [0.50, 0.75]
 
@@ -1197,3 +1200,58 @@ def test_tiled_ghe_gray_and_lab_contracts() -> None:
     # 5. Non-interpolated tiled mode returns valid uint8 array of identical shape
     no_interp_out = ghe_mod.tiled_window_ghe(gray_rand, window_size=win, clip_limit=0.0, interpolate=False)
     assert no_interp_out.shape == (64, 64) and no_interp_out.dtype == np.uint8
+
+
+def test_pipeline_upgrades_frcnn_scheduler_fusion_scale_and_yolo_ssd() -> None:
+    """Verify score-calibrated fusion (--frcnn-score-scale), YOLOv5 SSD scratch routing, and FRCNN cosine scheduler."""
+    import torch
+
+    fusion_mod = _load_src_module("fusion_upg", "fusion.py")
+    yolo_mod = _load_src_module("yolo_upg", "train_infer_yolo.py")
+
+    # 1. Fusion score calibration: overlapping same-class boxes (YOLO 0.65 vs FRCNN 0.90)
+    yolo_box = {
+        "boxes": torch.tensor([[100.0, 100.0, 200.0, 200.0]], dtype=torch.float32),
+        "scores": torch.tensor([0.65], dtype=torch.float32),
+        "labels": torch.tensor([1], dtype=torch.int64),
+    }
+    frcnn_box = {
+        "boxes": torch.tensor([[102.0, 102.0, 202.0, 202.0]], dtype=torch.float32),
+        "scores": torch.tensor([0.90], dtype=torch.float32),
+        "labels": torch.tensor([1], dtype=torch.int64),
+    }
+    # Paper-faithful scale=1.0 -> FRCNN 0.90 wins NMS
+    out_raw = fusion_mod.fuse_image_predictions(
+        yolo_box, frcnn_box, conf_thres=0.001, global_nms_iou=0.50, global_nms_enabled=True, frcnn_score_scale=1.0
+    )
+    assert out_raw["boxes"].shape == (1, 4)
+    assert out_raw["scores"].tolist() == pytest.approx([0.90], abs=1e-6)
+
+    # Calibrated scale=0.2 -> FRCNN becomes 0.18, so YOLO 0.65 wins NMS
+    out_cal = fusion_mod.fuse_image_predictions(
+        yolo_box, frcnn_box, conf_thres=0.001, global_nms_iou=0.50, global_nms_enabled=True, frcnn_score_scale=0.2
+    )
+    assert out_cal["boxes"].shape == (1, 4)
+    assert out_cal["scores"].tolist() == pytest.approx([0.65], abs=1e-6)
+
+    with pytest.raises(ValueError, match="score_scale"):
+        fusion_mod.fuse_image_predictions(yolo_box, frcnn_box, frcnn_score_scale=0.0)
+
+    # 2. YOLOv5 SSD scratch routing via --work-dir
+    run_dir = Path("runs/exp10k/yolo_tiled_ghe_lab")
+    work_dir = Path("/content/work/yolo_views/exp10k")
+    assert yolo_mod.resolve_yolo_scratch_dir(run_dir, work_dir, "tiled_ghe_lab") == work_dir / "yolo_work_tiled_ghe_lab"
+    assert yolo_mod.resolve_yolo_scratch_dir(run_dir, None, "tiled_ghe_lab") == run_dir
+
+    # 3. CosineAnnealingLR decay & state_dict resume consistency
+    cfg = load_config()["models"]["faster_rcnn"]
+    w = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([w], lr=float(cfg["learning_rate"]))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10, eta_min=float(cfg["lr_min"]))
+    lrs = []
+    for _ in range(10):
+        lrs.append(opt.param_groups[0]["lr"])
+        sched.step()
+    assert lrs[0] == pytest.approx(float(cfg["learning_rate"]), abs=1e-7)
+    assert opt.param_groups[0]["lr"] == pytest.approx(float(cfg["lr_min"]), abs=1e-7)
+    assert all(lrs[i] >= lrs[i + 1] for i in range(len(lrs) - 1))

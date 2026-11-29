@@ -75,6 +75,8 @@ models:
     batch_size: 2 # Safer default for Colab T4 16GB GPU with ResNet-152 FPN
     epochs: 20
     learning_rate: 0.005
+    lr_scheduler: "cosine" # "cosine" | "none" (CosineAnnealingLR stabilizes late-epoch convergence)
+    lr_min: 0.0001
     momentum: 0.9
     weight_decay: 0.0005
     weights: "weights/full/frcnn_resnet152_enpreninet.pth" # Default relative path template (isolated by --run-id)
@@ -85,6 +87,7 @@ fusion:
   intra_nms_iou: 0.50
   global_nms_iou: 0.50
   global_nms_enabled: true # Toggle for ablation (with vs. without global NMS)
+  frcnn_score_scale: 1.0 # [OPEN] Score calibration factor for FRCNN branch (1.0=paper faithful E5; e.g. 0.15-0.20 for calibrated E5+)
 
 evaluation:
   iou_thresholds: [0.50, 0.75]

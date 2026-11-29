@@ -430,6 +430,8 @@ _YOLO_COMPAT_BOOTSTRAP = "\n".join(
         "        b = self.getbbox(text)",
         "        return (b[2] - b[0], b[3] - b[1])",
         "    ImageFont.FreeTypeFont.getsize = _ft_getsize",
+        "import warnings",
+        "warnings.filterwarnings('ignore', category=FutureWarning, message='.*autocast.*')",
         "sys.argv = sys.argv[1:]",
         "sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))",
         "runpy.run_path(sys.argv[0], run_name='__main__')",
@@ -440,6 +442,13 @@ _YOLO_COMPAT_BOOTSTRAP = "\n".join(
 def _build_yolo_compat_cmd(script_path: Path, script_args: list[str]) -> list[str]:
     """Launch YOLOv5 v7.0 script with PyTorch 2.6+ / NumPy 2.x / Pillow 10+ compatibility shims."""
     return [sys.executable, "-c", _YOLO_COMPAT_BOOTSTRAP, str(script_path), *script_args]
+
+
+def resolve_yolo_scratch_dir(run_dir: Path, work_dir: Path | None, image_variant: str) -> Path:
+    """Route YOLOv5 per-epoch training & detect scratch outputs to local SSD work_dir when provided."""
+    if work_dir is not None:
+        return work_dir / f"yolo_work_{image_variant}"
+    return run_dir
 
 
 def run_real_yolo(
@@ -477,11 +486,13 @@ def run_real_yolo(
     run_dir.mkdir(parents=True, exist_ok=True)
     exported_weights.parent.mkdir(parents=True, exist_ok=True)
 
-    # A05 fix: allow local SSD work_dir for yolo_view so YOLOv5 does not read images from Google Drive
+    # A05 + SSD perf fix: keep yolo_view and per-epoch YOLOv5 train/infer scratch outputs on fast local SSD
     view_root = (work_dir / f"yolo_view_{image_variant}") if work_dir is not None else (run_dir / "yolo_view")
     dataset_yaml = _prepare_yolo_view(cfg, data_root, image_variant, view_root)
 
-    train_out_dir = run_dir / "train"
+    yolo_project_dir = resolve_yolo_scratch_dir(run_dir, work_dir, image_variant)
+    yolo_project_dir.mkdir(parents=True, exist_ok=True)
+    train_out_dir = yolo_project_dir / "train"
     if train_out_dir.exists():
         shutil.rmtree(train_out_dir)
 
@@ -504,7 +515,7 @@ def run_real_yolo(
             "--weights",
             f"{yolo_cfg['variant']}.pt",
             "--project",
-            str(run_dir),
+            str(yolo_project_dir),
             "--name",
             "train",
             "--exist-ok",
@@ -514,13 +525,17 @@ def run_real_yolo(
     )
     subprocess.run(train_cmd, check=True, env=yolo_env)
 
-    best_pt = run_dir / "train" / "weights" / "best.pt"
+    best_pt = train_out_dir / "weights" / "best.pt"
     if best_pt.is_file():
         shutil.copy2(best_pt, exported_weights)
     else:
         raise FileNotFoundError(f"YOLOv5 training finished without producing {best_pt}")
 
-    infer_dir = run_dir / f"infer_{eval_split}"
+    results_csv = train_out_dir / "results.csv"
+    if results_csv.is_file():
+        shutil.copy2(results_csv, run_dir / "train_results.csv")
+
+    infer_dir = yolo_project_dir / f"infer_{eval_split}"
     if infer_dir.exists():
         shutil.rmtree(infer_dir)
 
@@ -542,7 +557,7 @@ def run_real_yolo(
             "--save-conf",
             "--nosave",
             "--project",
-            str(run_dir),
+            str(yolo_project_dir),
             "--name",
             f"infer_{eval_split}",
             "--exist-ok",

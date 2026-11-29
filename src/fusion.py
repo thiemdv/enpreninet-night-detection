@@ -99,7 +99,10 @@ def _prepare_branch(
     apply_intra_nms: bool,
     intra_nms_iou: float,
     device: torch.device,
+    score_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if score_scale <= 0.0:
+        raise ValueError(f"score_scale must be > 0, got {score_scale}")
     if pred is None or pred["boxes"].numel() == 0:
         return (
             torch.empty((0, 4), dtype=torch.float32, device=device),
@@ -110,6 +113,9 @@ def _prepare_branch(
     boxes = pred["boxes"].detach().to(device=device, dtype=torch.float32)
     scores = pred["scores"].detach().to(device=device, dtype=torch.float32)
     labels = pred["labels"].detach().to(device=device, dtype=torch.long)
+
+    if score_scale != 1.0 and scores.numel() > 0:
+        scores = (scores * float(score_scale)).clamp(0.0, 1.0)
 
     if apply_intra_nms and boxes.shape[0] > 0:
         keep = batched_nms(boxes, scores, labels, float(intra_nms_iou))
@@ -131,15 +137,26 @@ def fuse_image_predictions(
     apply_intra_nms: bool = False,
     intra_nms_iou: float = 0.50,
     device: torch.device | str | None = None,
+    frcnn_score_scale: float = 1.0,
 ) -> dict[str, torch.Tensor]:
     """Fuse YOLOv5 and Faster R-CNN unified predictions for a single image."""
     dev = torch.device(device) if device is not None else torch.device("cpu")
 
     y_boxes, y_scores, y_labels = _prepare_branch(
-        yolo_pred, conf_thres=conf_thres, apply_intra_nms=apply_intra_nms, intra_nms_iou=intra_nms_iou, device=dev
+        yolo_pred,
+        conf_thres=conf_thres,
+        apply_intra_nms=apply_intra_nms,
+        intra_nms_iou=intra_nms_iou,
+        device=dev,
+        score_scale=1.0,
     )
     f_boxes, f_scores, f_labels = _prepare_branch(
-        frcnn_pred, conf_thres=conf_thres, apply_intra_nms=apply_intra_nms, intra_nms_iou=intra_nms_iou, device=dev
+        frcnn_pred,
+        conf_thres=conf_thres,
+        apply_intra_nms=apply_intra_nms,
+        intra_nms_iou=intra_nms_iou,
+        device=dev,
+        score_scale=frcnn_score_scale,
     )
 
     boxes = torch.cat([y_boxes, f_boxes], dim=0)
@@ -172,6 +189,7 @@ def fuse_prediction_dicts(
     apply_intra_nms: bool = False,
     intra_nms_iou: float = 0.50,
     device: torch.device | str | None = None,
+    frcnn_score_scale: float = 1.0,
 ) -> dict[int, dict[str, torch.Tensor]]:
     """Verify exact image_id alignment across branches and fuse all images."""
     yolo_keys = set(yolo_preds.keys())
@@ -195,6 +213,7 @@ def fuse_prediction_dicts(
             apply_intra_nms=apply_intra_nms,
             intra_nms_iou=intra_nms_iou,
             device=device,
+            frcnn_score_scale=frcnn_score_scale,
         )
     return fused
 
@@ -293,6 +312,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--intra-nms-iou", type=float, default=None, help="Override fusion.intra_nms_iou")
     parser.add_argument("--global-nms-iou", type=float, default=None, help="Override fusion.global_nms_iou")
+    parser.add_argument(
+        "--frcnn-score-scale",
+        type=float,
+        default=None,
+        help="Calibration scale multiplied into Faster R-CNN scores before fusion (default: fusion.frcnn_score_scale)",
+    )
     parser.add_argument("--eval-split", type=str, choices=("val", "test"), default="test", help="Split name")
     parser.add_argument("--device", type=str, default=None, help="Device: cpu, cuda, or auto")
     parser.add_argument(
@@ -322,6 +347,13 @@ def main() -> None:
     global_nms_iou = (
         float(args.global_nms_iou) if args.global_nms_iou is not None else float(fusion_cfg["global_nms_iou"])
     )
+    frcnn_score_scale = (
+        float(args.frcnn_score_scale)
+        if args.frcnn_score_scale is not None
+        else float(fusion_cfg.get("frcnn_score_scale", 1.0))
+    )
+    if frcnn_score_scale <= 0.0:
+        raise ValueError(f"--frcnn-score-scale must be > 0, got {frcnn_score_scale}")
     device = select_device(args.device, cfg)
 
     default_yolo, default_frcnn, default_out = resolve_fusion_paths(
@@ -354,6 +386,7 @@ def main() -> None:
         apply_intra_nms=args.apply_intra_nms,
         intra_nms_iou=intra_nms_iou,
         device=device,
+        frcnn_score_scale=frcnn_score_scale,
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -366,6 +399,7 @@ def main() -> None:
         "global_nms_enabled": global_nms_enabled,
         "global_nms_iou": global_nms_iou,
         "apply_intra_nms": args.apply_intra_nms,
+        "frcnn_score_scale": frcnn_score_scale,
         "conf_thres": args.conf_thres,
         "dataset_fingerprint": dataset_fp,
         "preprocessing_fingerprint": preproc_fp,
@@ -386,6 +420,7 @@ def main() -> None:
             apply_intra_nms=args.apply_intra_nms,
             intra_nms_iou=intra_nms_iou,
             device=device,
+            frcnn_score_scale=frcnn_score_scale,
         )
         tau_path = snapshot_path_for_tau(output_path, tau_val)
         torch.save(tau_preds, tau_path)
@@ -401,6 +436,7 @@ def main() -> None:
         "global_nms_enabled": global_nms_enabled,
         "global_nms_iou": global_nms_iou,
         "apply_intra_nms": args.apply_intra_nms,
+        "frcnn_score_scale": frcnn_score_scale,
         "conf_thres": args.conf_thres,
         "dataset_fingerprint": dataset_fp,
         "num_eval_images": len(fused_preds),
