@@ -1255,3 +1255,59 @@ def test_pipeline_upgrades_frcnn_scheduler_fusion_scale_and_yolo_ssd() -> None:
     assert lrs[0] == pytest.approx(float(cfg["learning_rate"]), abs=1e-7)
     assert opt.param_groups[0]["lr"] == pytest.approx(float(cfg["lr_min"]), abs=1e-7)
     assert all(lrs[i] >= lrs[i + 1] for i in range(len(lrs) - 1))
+
+
+def test_infer_demo_output(tmp_path: Path) -> None:
+    """Verify single-image interactive demo module (src/infer_demo.py) and Colab_Demo.ipynb contracts."""
+    import cv2
+    import importlib.util
+    import torch
+
+    demo_script = REPO_ROOT / "src" / "infer_demo.py"
+    assert demo_script.is_file(), f"Missing demo script: {demo_script}"
+    spec = importlib.util.spec_from_file_location("infer_demo_mod", demo_script)
+    assert spec is not None and spec.loader is not None
+    demo_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo_mod)
+
+    cfg = load_config()
+    # Check both raw and tiled_ghe_lab preprocessing return (640, 640, 3) uint8
+    sample_bgr = np.full((360, 640, 3), 25, dtype=np.uint8)
+    for variant in ("raw", "tiled_ghe_lab"):
+        pre = demo_mod.preprocess_demo_image(sample_bgr, cfg, image_variant=variant)
+        assert pre.shape == (640, 640, 3) and pre.dtype == np.uint8
+
+    # Run end-to-end offline CPU dummy inference & rendering
+    summary = demo_mod.run_demo(
+        cfg=cfg,
+        image_path=None,
+        run_id="dummy",
+        image_variant="raw",
+        yolo_weights=None,
+        frcnn_weights=None,
+        yolo_repo=None,
+        out_dir=tmp_path / "demo_out",
+        conf_thres=0.25,
+        frcnn_display_thres=0.65,
+        frcnn_score_scale=0.20,
+        device=torch.device("cpu"),
+        dummy=True,
+    )
+    out_img_p = Path(summary["output_image"])
+    cmp_img_p = Path(summary["comparison_image"])
+    assert out_img_p.is_file() and cmp_img_p.is_file()
+    out_img = cv2.imread(str(out_img_p), cv2.IMREAD_COLOR)
+    cmp_img = cv2.imread(str(cmp_img_p), cv2.IMREAD_COLOR)
+    assert out_img is not None and out_img.shape == (720, 1280, 3)
+    assert cmp_img is not None and cmp_img.ndim == 3 and cmp_img.shape[0] > 0 and cmp_img.shape[1] > 0
+    assert summary["total_detections"]["enpreninet"] >= 1
+
+    # Verify Colab_Demo.ipynb exists and references infer_demo.py + pinned YOLOv5 v7.0
+    demo_nb_path = REPO_ROOT / "notebooks" / "Colab_Demo.ipynb"
+    assert demo_nb_path.is_file(), f"Missing demo notebook: {demo_nb_path}"
+    demo_nb = json.loads(demo_nb_path.read_text(encoding="utf-8"))
+    assert demo_nb.get("nbformat") == 4
+    joined_src = "\n".join("".join(c.get("source", [])) for c in demo_nb.get("cells", []))
+    assert "src/infer_demo.py" in joined_src
+    assert "--branch v7.0" in joined_src
+    assert "files.upload()" in joined_src
