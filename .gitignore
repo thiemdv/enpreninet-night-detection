@@ -22,3 +22,6 @@ feature_list.json
 docs/
 .agent/
 *.pdf
+
+# Local reports & slides
+report/
