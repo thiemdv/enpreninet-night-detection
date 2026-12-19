@@ -1311,3 +1311,71 @@ def test_infer_demo_output(tmp_path: Path) -> None:
     assert "src/infer_demo.py" in joined_src
     assert "--branch v7.0" in joined_src
     assert "files.upload()" in joined_src
+
+
+def test_infer_video_demo_output(tmp_path: Path) -> None:
+    """Verify video demo module (src/infer_video_demo.py) and Colab_Demo.ipynb long-video contracts."""
+    import cv2
+    import importlib.util
+    import torch
+
+    vid_script = REPO_ROOT / "src" / "infer_video_demo.py"
+    assert vid_script.is_file(), f"Missing video demo script: {vid_script}"
+    spec = importlib.util.spec_from_file_location("infer_video_demo_mod", vid_script)
+    assert spec is not None and spec.loader is not None
+    vid_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vid_mod)
+
+    # Verify YOLOv5 v7.0 / Pillow 10+ / NumPy 2.x compatibility shims execute cleanly
+    vid_mod._apply_yolo_compat_shims()
+
+    cfg = load_config()
+    summary = vid_mod.run_video_demo(
+        cfg=cfg,
+        video_path=None,
+        run_id="dummy",
+        image_variant="raw",
+        yolo_weights=None,
+        frcnn_weights=None,
+        yolo_repo=None,
+        out_dir=tmp_path / "demo_video_out",
+        conf_thres=0.25,
+        frcnn_score_scale=0.35,
+        device=torch.device("cpu"),
+        dummy=True,
+        frame_stride=2,
+        max_frames=3,
+        batch_size=2,
+        show_progress=False,
+    )
+    out_vid_p = Path(summary["output_video"])
+    assert out_vid_p.is_file()
+    assert summary["processed_frames"] == 3
+    assert summary["total_detections"] >= 3
+    assert summary["batch_size"] == 2
+    assert summary["amp"] is False
+    assert isinstance(summary["h264_reencoded"], bool)
+    assert float(summary["output_size_mb"]) >= 0.0
+
+    cap = cv2.VideoCapture(str(out_vid_p))
+    assert cap.isOpened()
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 3
+    assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280
+    assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 720
+    cap.release()
+
+    demo_nb = json.loads((REPO_ROOT / "notebooks" / "Colab_Demo.ipynb").read_text(encoding="utf-8"))
+    video_cells = [
+        "".join(c.get("source", []))
+        for c in demo_nb.get("cells", [])
+        if c.get("cell_type") == "code" and "src/infer_video_demo.py" in "".join(c.get("source", []))
+    ]
+    assert len(video_cells) == 1, "Expected exactly 1 video demo code cell in Colab_Demo.ipynb"
+    video_cell_src = video_cells[0]
+    assert "DRIVE_VIDEO_PATH" in video_cell_src
+    assert "--batch-size" in video_cell_src
+    assert "--summary-json" in video_cell_src
+    assert "<= 25.0" in video_cell_src
+    assert "capture_output=True" not in video_cell_src, (
+        "Video demo cell must stream tqdm progress live without capture_output=True"
+    )
